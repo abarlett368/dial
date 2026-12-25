@@ -54,6 +54,7 @@ public sealed class NativeBackdrop : IDisposable
     private CompositionGeometricClip? _surfaceClip;
     private CompositionGeometrySource? _surfaceSource;
     private bool _surfacePending;
+    private bool _centerDirty;
     private Point[][] _contours = [];
     private readonly Dictionary<int, Point[][]> _selectionContours = [];
     private readonly SubclassProcedure _hostProcedure = static (window, message, wParam, lParam, id, data) =>
@@ -158,6 +159,7 @@ public sealed class NativeBackdrop : IDisposable
                 _maskCount = count;
                 _maskDpi = dpiScale;
                 _maskShowCenter = showCenter;
+                _centerDirty = false;
             }
             Kind = OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000)
                 ? BackdropKind.Windows11Acrylic : BackdropKind.Windows10Acrylic;
@@ -309,18 +311,31 @@ public sealed class NativeBackdrop : IDisposable
         CompositionTarget.Rendering -= UpdateSectorSurface;
         _surfacePending = false;
         if (_sectorSurface is null || _surfacePath is null) return;
-        var source = new CompositionGeometrySource(_sectorSurface);
+        try
+        {
+            UpdateSectorSurfaceCore();
+        }
+        catch (Exception exception) when (exception is COMException or Win32Exception
+            or ArgumentException or InvalidOperationException)
+        {
+            Trace.TraceWarning("The native sector surface could not be updated: {0}", exception.Message);
+        }
+    }
+
+    private void UpdateSectorSurfaceCore()
+    {
+        var source = new CompositionGeometrySource(_sectorSurface!);
         bool committed = false;
         try
         {
-            _surfacePath.Path = new CompositionPath(source.AsGeometry());
+            _surfacePath!.Path = new CompositionPath(source.AsGeometry());
             var previous = _surfaceSource;
             _surfaceSource = source;
             committed = true;
             previous?.Dispose();
         }
         finally { if (!committed) source.Dispose(); }
-        if (_centerGeometry is not null && _centerTintPath is not null)
+        if (_centerDirty && _centerGeometry is not null && _centerTintPath is not null)
         {
             var centerSource = new CompositionGeometrySource(CreateCenterFill(_maskDpi));
             bool centerCommitted = false;
@@ -349,6 +364,7 @@ public sealed class NativeBackdrop : IDisposable
                 }
                 finally { if (!outlineCommitted) outlineSource.Dispose(); }
             }
+            _centerDirty = false;
         }
     }
 
@@ -383,6 +399,7 @@ public sealed class NativeBackdrop : IDisposable
         _centerGeometry.Center = center;
         _centerGeometry.RadiusX = x;
         _centerGeometry.RadiusY = y;
+        _centerDirty = true;
         QueueSurfaceUpdate();
     }
 
@@ -447,20 +464,30 @@ public sealed class NativeBackdrop : IDisposable
 
     private static void PreserveAntialiasedEdges(IntPtr region)
     {
+        IntPtr expandedX = CreateRectRgn(0, 0, 0, 0);
         IntPtr expanded = CreateRectRgn(0, 0, 0, 0);
         IntPtr shifted = CreateRectRgn(0, 0, 0, 0);
         try
         {
-            if (expanded == IntPtr.Zero || shifted == IntPtr.Zero ||
-                CombineRgn(expanded, region, IntPtr.Zero, 5) == 0)
+            if (expandedX == IntPtr.Zero || expanded == IntPtr.Zero || shifted == IntPtr.Zero ||
+                CombineRgn(expandedX, region, IntPtr.Zero, 5) == 0)
                 throw new Win32Exception(Marshal.GetLastWin32Error());
             // Integer regions must also cover antialiasing at rounded and mitered corners.
-            for (int y = -2; y <= 2; y++)
+            // Separable 1D dilation (X then Y) is equivalent to the 5x5 Minkowski sum with 8 combines instead of 24.
             for (int x = -2; x <= 2; x++)
             {
-                if (x == 0 && y == 0) continue;
+                if (x == 0) continue;
                 if (CombineRgn(shifted, region, IntPtr.Zero, 5) == 0 ||
-                    OffsetRgn(shifted, x, y) == 0 || CombineRgn(expanded, expanded, shifted, 2) == 0)
+                    OffsetRgn(shifted, x, 0) == 0 || CombineRgn(expandedX, expandedX, shifted, 2) == 0)
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+            if (CombineRgn(expanded, expandedX, IntPtr.Zero, 5) == 0)
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            for (int y = -2; y <= 2; y++)
+            {
+                if (y == 0) continue;
+                if (CombineRgn(shifted, expandedX, IntPtr.Zero, 5) == 0 ||
+                    OffsetRgn(shifted, 0, y) == 0 || CombineRgn(expanded, expanded, shifted, 2) == 0)
                     throw new Win32Exception(Marshal.GetLastWin32Error());
             }
             if (CombineRgn(region, expanded, IntPtr.Zero, 5) == 0)
@@ -470,6 +497,7 @@ public sealed class NativeBackdrop : IDisposable
         {
             if (shifted != IntPtr.Zero) DeleteObject(shifted);
             if (expanded != IntPtr.Zero) DeleteObject(expanded);
+            if (expandedX != IntPtr.Zero) DeleteObject(expandedX);
         }
     }
 

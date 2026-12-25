@@ -12,16 +12,17 @@ files, folders, and URLs, run commands, paste text, or send shortcuts.
 Download the portable build from GitHub or install Dial Menu from the Microsoft
 Store. Store updates are delivered through the Store.
 
-## What's new in 1.4.11
+## What's new in 1.4.12
 
-- Run commands through Command Prompt, PowerShell, or a custom interpreter.
-- Choose icons from Windows symbols, image and ICO files, or EXE, DLL, and ICL resources.
-- Control media playback and send a single key or key combination.
-- Navigate the wheel with a keyboard or screen reader, including icons-only mode.
-- Keep Settings at a consistent size, with scrolling on smaller displays.
-- Continue using the menu when a saved icon resource is unavailable.
+- Faster wheel opening and smoother hover/center animations through shared
+  Direct2D resources, center-layout caching, and downsampled image icon caching.
+- Lower idle memory footprint with one-shot working-set trimming after 60 seconds
+  of inactivity.
+- Non-blocking installed-app picker loading in Settings.
+- Improved reliability for wheel dismissal animations, tray icon recovery,
+  transient Win32 window updates, and system preference events.
 
-See the [1.4.11 release notes](CHANGELOG.md#1411).
+See the [1.4.12 release notes](CHANGELOG.md#1412).
 
 ## Features
 

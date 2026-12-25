@@ -1,5 +1,23 @@
 # Release notes
 
+## 1.4.12
+
+- Reduce animation and rendering overhead by reusing a shared Direct2D factory,
+  rebuilding native center geometry only when the center disk resizes, and
+  simplifying hit-region edge dilation.
+- Speed up wheel opening by caching center-label layouts, precompiling text
+  measurement patterns, caching custom image icons with downsampled decoding,
+  and caching indexed resource icons with file timestamp validation.
+- Reduce idle memory usage with a one-shot working-set trim after 60 seconds
+  of inactivity instead of repeated trims.
+- Keep Settings responsive when opening the installed-app picker by loading
+  installed apps asynchronously.
+- Fix stale sector-scale animations continuing after the wheel is dismissed,
+  harden tray icon recovery and language updates, guard transient Win32 window
+  region errors, and release launched process handles promptly.
+- Skip redundant theme rebuilds for unrelated Windows user-preference
+  notifications.
+
 ## 1.4.11
 
 - Run commands and scripts in Command Prompt, PowerShell, or a custom

@@ -53,7 +53,12 @@ public partial class MainWindow : Window
         public string Name => LocalizationService.T(LocKey);
     }
 
+    private static readonly FontFamily SegoeUiFont = new("Segoe UI");
+    private static readonly FontFamily FluentIconsFont = new("Segoe Fluent Icons, Segoe MDL2 Assets");
     private readonly MenuConfig _config;
+
+    private static FontFamily ResolveIconFont(MenuItemModel item) =>
+        item.DisplayIsText ? SegoeUiFont : FluentIconsFont;
     private readonly ObservableCollection<MenuItemModel> _items;
     private bool _loading;
     private bool _recordingHotkey;
@@ -199,18 +204,31 @@ public partial class MainWindow : Window
             return;
         }
         var dpi = VisualTreeHelper.GetDpi(this);
-        ApplyWorkAreaLimits(new Size((info.Work.Right - info.Work.Left) / dpi.DpiScaleX,
-            (info.Work.Bottom - info.Work.Top) / dpi.DpiScaleY));
+        var workArea = new Rect(info.Work.Left / dpi.DpiScaleX, info.Work.Top / dpi.DpiScaleY,
+            (info.Work.Right - info.Work.Left) / dpi.DpiScaleX,
+            (info.Work.Bottom - info.Work.Top) / dpi.DpiScaleY);
+        ApplyWorkAreaLimits(workArea);
     }
 
-    private void ApplyWorkAreaLimits(Size available)
+    private void ApplyWorkAreaLimits(Rect workArea)
     {
         _updatingWorkArea = true;
         try
         {
-            MaxWidth = available.Width;
-            MaxHeight = available.Height;
-            Width = Math.Min(920, available.Width);
+            MaxWidth = workArea.Width;
+            MaxHeight = workArea.Height;
+            // Only clamp a size that no longer fits; never reset a user-chosen
+            // size on every move or DPI change.
+            if (double.IsNaN(Width) || Width > workArea.Width) Width = Math.Min(920, workArea.Width);
+            if (double.IsNaN(Height) || Height > workArea.Height) Height = Math.Min(900, workArea.Height);
+
+            // CenterScreen can place the title bar outside the working area when the
+            // window is as tall as the work area. Keep a grab margin reachable.
+            const double titleBarMargin = 48;
+            if (!double.IsNaN(Top))
+                Top = Math.Clamp(Top, workArea.Top, Math.Max(workArea.Top, workArea.Bottom - titleBarMargin));
+            if (!double.IsNaN(Left))
+                Left = Math.Clamp(Left, workArea.Left, Math.Max(workArea.Left, workArea.Right - titleBarMargin));
         }
         finally { _updatingWorkArea = false; }
     }
@@ -409,7 +427,7 @@ public partial class MainWindow : Window
         AdministratorBox.IsChecked = item.RunAsAdministrator;
         CommandBox.SelectedItem = _commandItems.FirstOrDefault(c => c.Command == item.Command) ?? _commandItems[0];
         IconBox.Text = item.Icon;
-        IconBox.FontFamily = new System.Windows.Media.FontFamily(item.DisplayFontFamily);
+        IconBox.FontFamily = ResolveIconFont(item);
         EnabledBox.IsChecked = item.Enabled;
         UpdateFieldVisibility(item.Type);
         _loading = false;
@@ -502,7 +520,7 @@ public partial class MainWindow : Window
         Selected.Icon = IconBox.Text;
         Selected.IconIndex = null;
         RefreshSelectedIcon();
-        IconBox.FontFamily = new System.Windows.Media.FontFamily(Selected.DisplayFontFamily);
+        IconBox.FontFamily = ResolveIconFont(Selected);
     }
 
     private void IconBrowseButton_Click(object sender, RoutedEventArgs e)
@@ -516,7 +534,7 @@ public partial class MainWindow : Window
         IconBox.Text = item.Icon;
         _loading = false;
         RefreshSelectedIcon();
-        IconBox.FontFamily = new System.Windows.Media.FontFamily(item.DisplayFontFamily);
+        IconBox.FontFamily = ResolveIconFont(item);
         ClearStatus();
         UpdateSaveAccent();
     }
@@ -621,11 +639,15 @@ public partial class MainWindow : Window
         if (dialog.ShowDialog(this) == true) TargetBox.Text = dialog.FolderName;
     }
 
-    private void InstalledAppsButton_Click(object sender, RoutedEventArgs e)
+    private async void InstalledAppsButton_Click(object sender, RoutedEventArgs e)
     {
+        if (!InstalledAppsButton.IsEnabled) return;
+        InstalledAppsButton.IsEnabled = false;
         try
         {
-            var dialog = new InstalledAppsWindow(InstalledAppService.GetApps()) { Owner = this };
+            var apps = await Task.Run(InstalledAppService.GetApps);
+            if (!IsLoaded) return;
+            var dialog = new InstalledAppsWindow(apps) { Owner = this };
             if (dialog.ShowDialog() == true && dialog.SelectedApp is { } app)
             {
                 TargetBox.Text = app.Target;
@@ -637,6 +659,10 @@ public partial class MainWindow : Window
         {
             ErrorService.LogError("InstalledAppsError", exception);
             ShowStatus(ErrorService.GetMessage("InstalledAppsError", exception), true);
+        }
+        finally
+        {
+            InstalledAppsButton.IsEnabled = true;
         }
     }
 
@@ -840,12 +866,15 @@ public partial class MainWindow : Window
         StatusText.Visibility = Visibility.Visible;
 
         if (error) return;
-        _statusTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
-        _statusTimer.Tick += (_, _) =>
+        if (_statusTimer is null)
         {
-            StatusText.Visibility = Visibility.Collapsed;
-            _statusTimer.Stop();
-        };
+            _statusTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
+            _statusTimer.Tick += (_, _) =>
+            {
+                StatusText.Visibility = Visibility.Collapsed;
+                _statusTimer.Stop();
+            };
+        }
         _statusTimer.Start();
     }
 

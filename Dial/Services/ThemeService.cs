@@ -13,6 +13,7 @@ public static class ThemeService
     private static readonly Windows.UI.ViewManagement.UISettings WindowsSettings = new();
     private static Windows.UI.Color _lastWindowsAccent = WindowsAccent;
     private static bool _systemUsesDarkTitleBar = ReadSystemUsesDarkTitleBar();
+    private static bool _lastHighContrast = SystemParameters.HighContrast;
     public static Windows.UI.Color WindowsAccent =>
         WindowsSettings.GetColorValue(Windows.UI.ViewManagement.UIColorType.Accent);
 
@@ -42,12 +43,24 @@ public static class ThemeService
     static ThemeService()
     {
         WindowsSettings.ColorValuesChanged += OnWindowsColorsChanged;
-        SystemEvents.UserPreferenceChanged += (_, _) =>
+        SystemEvents.UserPreferenceChanged += (_, args) =>
         {
+            if (args.Category is not (UserPreferenceCategory.General or UserPreferenceCategory.Color
+                or UserPreferenceCategory.VisualStyle or UserPreferenceCategory.Accessibility
+                or UserPreferenceCategory.Desktop))
+                return;
             if (Application.Current is { } app && !app.Dispatcher.HasShutdownStarted)
                 app.Dispatcher.BeginInvoke(() =>
                 {
-                    RefreshWindowAppearance(ReadSystemUsesDarkTitleBar());
+                    bool dark = ReadSystemUsesDarkTitleBar();
+                    bool highContrast = SystemParameters.HighContrast;
+                    var accent = WindowsAccent;
+                    if (dark != _systemUsesDarkTitleBar || highContrast != _lastHighContrast)
+                        RefreshWindowAppearance(dark);
+                    if (highContrast == _lastHighContrast && accent.Equals(_lastWindowsAccent))
+                        return;
+                    _lastHighContrast = highContrast;
+                    _lastWindowsAccent = accent;
                     SetTheme(CurrentTheme);
                 });
         };

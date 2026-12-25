@@ -53,6 +53,18 @@ public static class DialGeometry
         double angle = Math.Atan2(y, x) * 180 / Math.PI;
         double normalized = (angle + 90 + sweep / 2 + 360) % 360;
         int index = (int)(normalized / sweep) % count;
+
+        // A point well inside a sector does not need the exact geometry test; only
+        // points near a separator (or the inner/outer edge) can fall in a cut.
+        double radius = Math.Sqrt(radiusSquared);
+        double fraction = normalized / sweep;
+        double boundaryDegrees = Math.Abs(fraction - Math.Round(fraction)) * sweep;
+        double edgeClearance = radius * Math.Sin(boundaryDegrees * Math.PI / 180);
+        double clearance = (SectorGap + OutlineThickness) / 2;
+        if (edgeClearance > clearance + 0.5 &&
+            radius > InnerRadius + clearance && radius < OuterRadius - clearance)
+            return index;
+
         return CreateSector(index, count).FillContains(position) ? index : -1;
     }
 
@@ -103,6 +115,11 @@ public static class DialGeometry
         => StackedContentCache.GetOrAdd((index, count, iconOutside),
             key => BuildStackedContentBounds(key.Index, key.Count, key.IconOutside));
 
+    private static readonly double[] StackedIconSizes = [20.0, 18.0];
+    private static readonly double[] StackedLabelHeights = [48.0, 36.0, 24.0];
+    private static readonly double[] StackedHorizontalOffsets = [2.0];
+    private static readonly double[] StackedDiagonalOffsets = [-8.0, -6.0, -4.0, -2.0, 0.0, 2.0, 4.0, 6.0, 8.0, 10.0, 12.0];
+
     private static (Rect Icon, Rect Label)? BuildStackedContentBounds(int index, int count, bool iconOutside)
     {
         double angle = CenterAngle(index, count) * Math.PI / 180;
@@ -118,13 +135,15 @@ public static class DialGeometry
             var rectangle = new RectangleGeometry(bounds);
             return sector.FillContainsWithDetail(rectangle) == IntersectionDetail.FullyContains;
         }
+        double[] offsets = horizontal ? StackedHorizontalOffsets : StackedDiagonalOffsets;
+        double centerDeg = CenterAngle(index, count);
         for (double width = 64; width >= 24; width -= 2)
-            foreach (double iconSize in new[] { 20.0, 18 })
-            foreach (double labelHeight in new[] { 48.0, 36, 24 })
+            foreach (double iconSize in StackedIconSizes)
+            foreach (double labelHeight in StackedLabelHeights)
                 for (double radius = InnerRadius + 20; radius <= OuterRadius - 20; radius += 2)
-                foreach (double offset in horizontal ? new[] { 2.0 } : new[] { -8.0, -6, -4, -2, 0, 2, 4, 6, 8, 10, 12 })
+                foreach (double offset in offsets)
                 {
-                    Point center = Polar(radius, CenterAngle(index, count));
+                    Point center = Polar(radius, centerDeg);
                     double xOffset = Math.Cos(angle) * offset * radialDirection;
                     var icon = new Rect(center.X + xOffset - iconSize / 2,
                         center.Y + direction * (labelHeight / 2 + 2) - iconSize / 2, iconSize, iconSize);
@@ -144,15 +163,19 @@ public static class DialGeometry
         if (nearX * nearX + nearY * nearY < InnerRadius * InnerRadius) return false;
         double start = BoundaryAngle(index, count) * Math.PI / 180;
         double end = BoundaryAngle(index + 1, count) * Math.PI / 180;
-        foreach (Point corner in new[] { bounds.TopLeft, bounds.TopRight, bounds.BottomLeft, bounds.BottomRight })
+        double cosStart = Math.Cos(start), sinStart = Math.Sin(start);
+        double cosEnd = Math.Cos(end), sinEnd = Math.Sin(end);
+        double clearance = (SectorGap + OutlineThickness) / 2;
+        double outerSq = OuterRadius * OuterRadius;
+        bool CheckCorner(Point corner)
         {
             double x = corner.X - Center, y = corner.Y - Center;
-            if (x * x + y * y > OuterRadius * OuterRadius) return false;
-            double clearance = (SectorGap + OutlineThickness) / 2;
-            if (count > 1 && (Math.Cos(start) * y - Math.Sin(start) * x < clearance ||
-                Math.Sin(end) * x - Math.Cos(end) * y < clearance)) return false;
+            if (x * x + y * y > outerSq) return false;
+            return count <= 1 || (cosStart * y - sinStart * x >= clearance &&
+                sinEnd * x - cosEnd * y >= clearance);
         }
-        return true;
+        return CheckCorner(bounds.TopLeft) && CheckCorner(bounds.TopRight) &&
+               CheckCorner(bounds.BottomLeft) && CheckCorner(bounds.BottomRight);
     }
 
     public static Geometry CreateSector(int index, int count)
@@ -225,12 +248,12 @@ public static class DialGeometry
         }
         geometry.Freeze();
         var cuts = new GeometryGroup();
-        for (int boundary = 0; boundary < count; boundary++)
-        {
-            var line = new LineGeometry(new Point(Center, Center),
-                Polar(OuterRadius + OutlineThickness, BoundaryAngle(boundary, count)));
-            cuts.Children.Add(line.GetWidenedPathGeometry(new Pen(Brushes.Black, cutWidth)));
-        }
+        var pen = new Pen(Brushes.Black, cutWidth);
+        var centerPoint = new Point(Center, Center);
+        var startLine = new LineGeometry(centerPoint, Polar(OuterRadius + OutlineThickness, start));
+        var endLine = new LineGeometry(centerPoint, Polar(OuterRadius + OutlineThickness, end));
+        cuts.Children.Add(startLine.GetWidenedPathGeometry(pen));
+        cuts.Children.Add(endLine.GetWidenedPathGeometry(pen));
         var separated = new CombinedGeometry(GeometryCombineMode.Exclude, geometry, cuts);
         separated.Freeze();
         return separated;

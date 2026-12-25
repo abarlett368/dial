@@ -1,7 +1,9 @@
+using System.Diagnostics;
 using System.IO;
 using System.Text.Json;
 using System.Runtime.InteropServices;
 using System.Windows;
+using System.Windows.Threading;
 using Dial.Models;
 using Dial.Services;
 
@@ -20,12 +22,35 @@ public partial class App : Application
     private SingleInstanceService? _singleInstance;
     private readonly SemaphoreSlim _configurationGate = new(1, 1);
     private bool _openingSettings;
+    private DispatcherTimer? _idleTimer;
+    private long _lastActivityTick = Environment.TickCount64;
+    private bool _workingSetTrimmed;
+    private const long IdleTrimIntervalMs = 60_000;
 
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
-        ErrorService.InitializeLog(Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "dial", "logs"));
+        string logDirectory;
+        int logArgument = Array.IndexOf(e.Args, "--log");
+        if (logArgument >= 0)
+        {
+            if (logArgument + 1 >= e.Args.Length || string.IsNullOrWhiteSpace(e.Args[logArgument + 1]) ||
+                e.Args[logArgument + 1].StartsWith("--", StringComparison.Ordinal))
+            {
+                ErrorService.InitializeLog(Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "dial", "logs"));
+                ErrorService.Report("ConfigLoadError", new ArgumentException("Specify a log directory after --log."));
+                Shutdown(1);
+                return;
+            }
+            logDirectory = e.Args[logArgument + 1];
+        }
+        else
+        {
+            logDirectory = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "dial", "logs");
+        }
+        ErrorService.InitializeLog(logDirectory);
         int configArgument = Array.IndexOf(e.Args, "--config");
         if (configArgument >= 0)
         {
@@ -78,6 +103,8 @@ public partial class App : Application
 
         _tray = new TrayIconService(ShowSettings, ReloadConfig, ExitApplication);
         _singleInstance.Listen(() => Dispatcher.BeginInvoke(ShowSettings));
+        StartIdleTimer();
+        RestartIdleTimer();
 
         if (e.Args.Contains("--settings") || !_configService.Existed)
         {
@@ -102,11 +129,56 @@ public partial class App : Application
 
     private void ShowRadialMenu()
     {
+        RestartIdleTimer();
         _radial?.ShowMenu(_config.Items, _config.ShowAtMouse, _config.HoverColor, _config.IconMode, _config.ShowCenter);
     }
 
+    private void StartIdleTimer()
+    {
+        _idleTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(10) };
+        _idleTimer.Tick += (_, _) =>
+        {
+            if (_radial is { IsVisible: true } || _settings is { IsVisible: true })
+            {
+                _lastActivityTick = Environment.TickCount64;
+                return;
+            }
+            if (_workingSetTrimmed || Environment.TickCount64 - _lastActivityTick < IdleTrimIntervalMs) return;
+            _idleTimer?.Stop();
+            _workingSetTrimmed = true;
+            TrimWorkingSet();
+        };
+        _idleTimer.Start();
+    }
+
+    private void TrimWorkingSet()
+    {
+        try
+        {
+            if (!EmptyWorkingSet(GetCurrentProcess()))
+                Trace.TraceWarning("Could not trim the working set: {0}", Marshal.GetLastWin32Error());
+        }
+        catch (Exception exception) when (exception is DllNotFoundException or EntryPointNotFoundException)
+        {
+            Trace.TraceWarning("Working-set trimming is unavailable: {0}", exception.Message);
+        }
+    }
+
+    private void RestartIdleTimer()
+    {
+        _lastActivityTick = Environment.TickCount64;
+        _workingSetTrimmed = false;
+        if (_idleTimer is { IsEnabled: false }) _idleTimer.Start();
+    }
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentProcess();
+    [DllImport("psapi.dll", SetLastError = true)]
+    private static extern bool EmptyWorkingSet(IntPtr process);
+
     private async void ShowSettings()
     {
+        RestartIdleTimer();
         if (_openingSettings) return;
         _openingSettings = true;
         try
@@ -160,6 +232,7 @@ public partial class App : Application
 
     private async void ReloadConfig()
     {
+        RestartIdleTimer();
         try
         {
             await CommitConfigurationAsync(_configService.Load, false);
@@ -225,7 +298,10 @@ public partial class App : Application
         _tray?.Dispose();
         LocalizationService.LanguageChanged -= OnLanguageChanged;
         ThemeService.ThemeChanged -= OnThemeChanged;
+        _idleTimer?.Stop();
+        _idleTimer = null;
         _singleInstance?.Dispose();
+        _configurationGate.Dispose();
         NativeBackdrop.ReleaseDispatcherQueue();
         base.OnExit(e);
     }

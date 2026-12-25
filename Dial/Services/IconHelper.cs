@@ -20,7 +20,10 @@ public static class IconHelper
     private const uint ShgfiIcon = 0x100;
     private const uint ShgfiLargeIcon = 0x0;
 
-    private static readonly ConcurrentDictionary<string, ImageSource> IconCache = new();
+    private static readonly ConcurrentDictionary<string, ImageSource> IconCache = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConcurrentDictionary<string, string?> ExecutableCache = new(StringComparer.OrdinalIgnoreCase);
+    private const int MaximumCachedIcons = 512;
+    private const int MaximumMenuIconPixels = 64;
 
     public static IconSpec Resolve(MenuItemModel item)
     {
@@ -31,11 +34,8 @@ public static class IconHelper
             {
                 try
                 {
-                    if (iconIndex < GetResourceIconCount(iconPath))
-                    {
-                        var resourceIcon = GetCachedResourceIcon(iconPath, iconIndex);
-                        if (resourceIcon is not null) return new IconSpec(null, resourceIcon);
-                    }
+                    var resourceIcon = GetCachedResourceIcon(iconPath, iconIndex);
+                    if (resourceIcon is not null) return new IconSpec(null, resourceIcon);
                 }
                 catch (IOException)
                 {
@@ -46,7 +46,7 @@ public static class IconHelper
             {
                 if (File.Exists(iconPath))
                 {
-                    var img = LoadImage(iconPath);
+                    var img = GetCachedImageFile(iconPath);
                     if (img is not null) return new IconSpec(null, img);
                 }
 
@@ -65,7 +65,7 @@ public static class IconHelper
                         if (!IconCache.TryGetValue(item.Target, out var appImage))
                         {
                             appImage = InstalledAppService.GetIcon(item.Target);
-                            if (appImage is not null) IconCache[item.Target] = appImage;
+                            if (appImage is not null) StoreIcon(item.Target, appImage);
                         }
                         return appImage is not null ? new IconSpec(null, appImage) : new IconSpec(MenuGlyphs.ForType(item.Type), null);
                     }
@@ -86,23 +86,57 @@ public static class IconHelper
         }
     }
 
+    private static void StoreIcon(string key, ImageSource image)
+    {
+        if (IconCache.Count >= MaximumCachedIcons) IconCache.Clear();
+        IconCache[key] = image;
+    }
+
     private static ImageSource? GetCachedIcon(string path)
     {
-        string key = path.ToLowerInvariant();
-        if (IconCache.TryGetValue(key, out var cached)) return cached;
+        if (IconCache.TryGetValue(path, out var cached)) return cached;
 
         var img = ExtractFileIcon(path);
-        if (img is not null) IconCache[key] = img;
+        if (img is not null) StoreIcon(path, img);
         return img;
     }
 
     private static ImageSource? GetCachedResourceIcon(string path, int index)
     {
-        string key = $"{path.ToLowerInvariant()}|{index}";
+        if (!File.Exists(path)) return null;
+        long lastWriteTicks;
+        try { lastWriteTicks = File.GetLastWriteTimeUtc(path).Ticks; }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return null;
+        }
+        string key = $"{path}|{index}|{lastWriteTicks}";
         if (IconCache.TryGetValue(key, out var cached)) return cached;
 
+        if (index >= GetResourceIconCount(path)) return null;
         var image = LoadResourceIcon(path, index);
-        if (image is not null) IconCache[key] = image;
+        if (image is not null) StoreIcon(key, image);
+        return image;
+    }
+
+    private static ImageSource? GetCachedImageFile(string path)
+    {
+        string fullPath;
+        long lastWriteTicks;
+        try
+        {
+            fullPath = Path.GetFullPath(path);
+            lastWriteTicks = File.GetLastWriteTimeUtc(fullPath).Ticks;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return null;
+        }
+        string key = $"{fullPath}|file|{lastWriteTicks}";
+        if (IconCache.TryGetValue(key, out var cached)) return cached;
+
+        var image = LoadImage(fullPath, MaximumMenuIconPixels);
+        if (image is not null) StoreIcon(key, image);
         return image;
     }
 
@@ -161,6 +195,14 @@ public static class IconHelper
 
     private static string? ResolveExecutable(string target)
     {
+        if (ExecutableCache.TryGetValue(target, out string? cached)) return cached;
+        string? resolved = ResolveExecutableCore(target);
+        if (resolved is not null) ExecutableCache[target] = resolved;
+        return resolved;
+    }
+
+    private static string? ResolveExecutableCore(string target)
+    {
         if (string.IsNullOrWhiteSpace(target)) return null;
 
         string expanded = Environment.ExpandEnvironmentVariables(target.Trim().Trim('"'));
@@ -217,13 +259,14 @@ public static class IconHelper
         }
     }
 
-    private static ImageSource? LoadImage(string path)
+    private static ImageSource? LoadImage(string path, int decodePixelWidth = 0)
     {
         try
         {
             var bmp = new BitmapImage();
             bmp.BeginInit();
             bmp.CacheOption = BitmapCacheOption.OnLoad;
+            if (decodePixelWidth > 0) bmp.DecodePixelWidth = decodePixelWidth;
             bmp.UriSource = new Uri(Path.GetFullPath(path), UriKind.Absolute);
             bmp.EndInit();
             bmp.Freeze();

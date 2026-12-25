@@ -220,8 +220,11 @@ public partial class IconPickerWindow : Window
 
     private void ScrollToSelectedIcon()
     {
-        if (_selectedIcon is { } selected)
-            IconList.ScrollIntoView(IconList.Items[Array.IndexOf(_icons, selected) / _columns]);
+        if (_selectedIcon is not { } selected || _columns <= 0) return;
+        int index = Array.IndexOf(_icons, selected);
+        int row = index >= 0 ? index / _columns : -1;
+        if (row >= 0 && row < IconList.Items.Count)
+            IconList.ScrollIntoView(IconList.Items[row]);
     }
 
     private void IconList_SizeChanged(object sender, SizeChangedEventArgs e)

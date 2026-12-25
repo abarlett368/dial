@@ -26,6 +26,7 @@ public sealed class TrayIconService : IDisposable
 
     private HwndSource? _source;
     private IntPtr _icon;
+    private bool _ownsIcon;
     private bool _added;
     private bool _disposed;
     private readonly uint _taskbarCreated = RegisterWindowMessage("TaskbarCreated");
@@ -50,16 +51,47 @@ public sealed class TrayIconService : IDisposable
         _source = new HwndSource(parameters);
         _source.AddHook(WndProc);
 
-        _icon = ExtractIcon();
-        AddOrModify(NimAdd);
-        _added = true;
+        try
+        {
+            _icon = ExtractIcon();
+            _ownsIcon = true;
+        }
+        catch (Exception exception) when (exception is Win32Exception or InvalidOperationException)
+        {
+            Trace.TraceWarning("The application icon could not be extracted: {0}", exception.Message);
+            _icon = LoadIcon(IntPtr.Zero, new IntPtr(32512)); // IDI_APPLICATION
+            _ownsIcon = false;
+        }
+        if (_icon == IntPtr.Zero)
+        {
+            Trace.TraceWarning("The notification area icon was not created.");
+            _added = false;
+        }
+        else
+        {
+            try
+            {
+                AddOrModify(NimAdd);
+                _added = true;
+            }
+            catch (Win32Exception exception)
+            {
+                Trace.TraceWarning("The notification area icon could not be added: {0}", exception.Message);
+                _added = false;
+            }
+        }
     }
 
     public void ApplyLanguage()
     {
-        if (_added)
+        if (!_added) return;
+        try
         {
             AddOrModify(NimModify);
+        }
+        catch (Win32Exception exception)
+        {
+            Trace.TraceWarning("The notification area icon tooltip could not be updated: {0}", exception.Message);
         }
     }
 
@@ -79,7 +111,7 @@ public sealed class TrayIconService : IDisposable
 
     private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
-        if ((uint)msg == _taskbarCreated)
+        if (_taskbarCreated != 0 && (uint)msg == _taskbarCreated && _icon != IntPtr.Zero)
         {
             var data = CreateData();
             // DPI changes can announce TaskbarCreated without removing the existing icon.
@@ -191,7 +223,7 @@ public sealed class TrayIconService : IDisposable
             _added = false;
         }
 
-        if (_icon != IntPtr.Zero)
+        if (_icon != IntPtr.Zero && _ownsIcon)
         {
             DestroyIcon(_icon);
             _icon = IntPtr.Zero;
@@ -243,6 +275,9 @@ public sealed class TrayIconService : IDisposable
 
     [DllImport("user32.dll")]
     private static extern bool PostMessage(IntPtr window, int message, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr LoadIcon(IntPtr instance, IntPtr iconId);
 
     [DllImport("user32.dll")]
     private static extern bool DestroyIcon(IntPtr iconHandle);

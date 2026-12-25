@@ -9,35 +9,78 @@ namespace Dial.Services;
 public sealed class CompositionGeometrySource : CompositionGeometrySource.IGeometrySourceAbi,
     CompositionGeometrySource.IInspectableAbi, CompositionGeometrySource.IGeometrySourceInterop, IDisposable
 {
-    private IntPtr _factory;
+    private static readonly object FactoryLock = new();
+    private static IntPtr _sharedFactory;
+    private static CreatePathGeometry? _createPathGeometry;
+    private readonly IntPtr _factory;
     private IntPtr _geometry;
+
+    private static IntPtr GetSharedFactory()
+    {
+        if (_sharedFactory != IntPtr.Zero) return _sharedFactory;
+        lock (FactoryLock)
+        {
+            if (_sharedFactory != IntPtr.Zero) return _sharedFactory;
+            Guid id = new("06152247-6f50-465a-9245-118bfd3b6007");
+            Marshal.ThrowExceptionForHR(D2D1CreateFactory(1, ref id, IntPtr.Zero, out IntPtr factory));
+            _createPathGeometry = Method<CreatePathGeometry>(factory, 10);
+            _sharedFactory = factory;
+            return factory;
+        }
+    }
 
     public CompositionGeometrySource(Geometry geometry)
     {
         bool initialized = false;
         try
         {
-            Guid id = new("06152247-6f50-465a-9245-118bfd3b6007");
-            Marshal.ThrowExceptionForHR(D2D1CreateFactory(1, ref id, IntPtr.Zero, out _factory));
-            Marshal.ThrowExceptionForHR(Method<CreatePathGeometry>(_factory, 10)(_factory, out _geometry));
+            _factory = GetSharedFactory();
+            Marshal.ThrowExceptionForHR(_createPathGeometry!(_factory, out _geometry));
             Marshal.ThrowExceptionForHR(Method<OpenGeometry>(_geometry, 17)(_geometry, out IntPtr sink));
             try
             {
                 var flattened = geometry.GetFlattenedPathGeometry(0.05, ToleranceType.Absolute);
                 Method<SetFillMode>(sink, 3)(sink, flattened.FillRule == FillRule.Nonzero ? 1 : 0);
+                var beginFigure = Method<BeginFigure>(sink, 5);
+                var addLines = Method<AddLines>(sink, 6);
+                var endFigure = Method<EndFigure>(sink, 8);
+                var closeGeometry = Method<CloseGeometry>(sink, 9);
+                var buffer = Array.Empty<FloatPoint>();
                 foreach (var figure in flattened.Figures)
                 {
-                    Method<BeginFigure>(sink, 5)(sink, new FloatPoint(figure.StartPoint), 0);
-                    var points = figure.Segments.SelectMany(segment => segment switch
+                    beginFigure(sink, new FloatPoint(figure.StartPoint), 0);
+                    int count = 0;
+                    foreach (var segment in figure.Segments)
                     {
-                        PolyLineSegment lines => lines.Points.AsEnumerable(),
-                        LineSegment line => [line.Point],
-                        _ => throw new InvalidOperationException("The composition clip contains a curved segment.")
-                    }).Select(point => new FloatPoint(point)).ToArray();
-                    Method<AddLines>(sink, 6)(sink, points, (uint)points.Length);
-                    Method<EndFigure>(sink, 8)(sink, 1);
+                        count += segment switch
+                        {
+                            PolyLineSegment lines => lines.Points.Count,
+                            LineSegment => 1,
+                            _ => throw new InvalidOperationException("The composition clip contains a curved segment.")
+                        };
+                    }
+                    if (count > 0)
+                    {
+                        if (buffer.Length < count) buffer = new FloatPoint[count];
+                        int offset = 0;
+                        foreach (var segment in figure.Segments)
+                        {
+                            if (segment is PolyLineSegment lines)
+                            {
+                                var pts = lines.Points;
+                                for (int i = 0; i < pts.Count; i++)
+                                    buffer[offset++] = new FloatPoint(pts[i]);
+                            }
+                            else if (segment is LineSegment line)
+                            {
+                                buffer[offset++] = new FloatPoint(line.Point);
+                            }
+                        }
+                        addLines(sink, buffer, (uint)count);
+                    }
+                    endFigure(sink, 1);
                 }
-                Marshal.ThrowExceptionForHR(Method<CloseGeometry>(sink, 9)(sink));
+                Marshal.ThrowExceptionForHR(closeGeometry(sink));
             }
             finally { Marshal.Release(sink); }
             initialized = true;
@@ -82,7 +125,6 @@ public sealed class CompositionGeometrySource : CompositionGeometrySource.IGeome
     public void Dispose()
     {
         if (_geometry != IntPtr.Zero) { Marshal.Release(_geometry); _geometry = IntPtr.Zero; }
-        if (_factory != IntPtr.Zero) { Marshal.Release(_factory); _factory = IntPtr.Zero; }
     }
 
     private static T Method<T>(IntPtr instance, int slot) where T : Delegate =>

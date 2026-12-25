@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
@@ -15,6 +16,7 @@ public static class InstalledAppService
 {
     public const string TargetPrefix = @"shell:AppsFolder\";
     private static readonly Guid ShellItemId = new("43826d1e-e718-42ee-bc55-a1e261c37bfe");
+    private static readonly ConcurrentDictionary<string, bool> ElevationSupportCache = new(StringComparer.OrdinalIgnoreCase);
 
     public static bool IsShellTarget(string target) =>
         target.StartsWith(TargetPrefix, StringComparison.OrdinalIgnoreCase);
@@ -26,7 +28,20 @@ public static class InstalledAppService
 
     public static bool SupportsElevation(string target)
     {
-        if (!IsValidTarget(target)) return false;
+        if (ElevationSupportCache.TryGetValue(target, out bool cached)) return cached;
+        bool supported = ProbeElevationSupport(target, out bool completed);
+        if (completed) ElevationSupportCache[target] = supported;
+        return supported;
+    }
+
+    private static bool ProbeElevationSupport(string target, out bool completed)
+    {
+        completed = false;
+        if (!IsValidTarget(target))
+        {
+            completed = true;
+            return false;
+        }
         IShellItem? item = null;
         object? handler = null;
         IntPtr menu = IntPtr.Zero;
@@ -48,8 +63,12 @@ public static class InstalledAppService
                 verb.Clear();
                 if (contextMenu.GetCommandString(new UIntPtr(index), 4, IntPtr.Zero, verb, (uint)verb.Capacity) >= 0 &&
                     string.Equals(verb.ToString(), "runas", StringComparison.OrdinalIgnoreCase))
+                {
+                    completed = true;
                     return true;
+                }
             }
+            completed = true;
             return false;
         }
         catch (Exception exception) when (exception is COMException or IOException or UnauthorizedAccessException)
@@ -83,7 +102,7 @@ public static class InstalledAppService
                 throw new ArgumentException(LocalizationService.T("AppArgumentsNotSupported"));
             var start = new ProcessStartInfo("explorer.exe") { UseShellExecute = true };
             start.ArgumentList.Add(target);
-            Process.Start(start);
+            using var _ = Process.Start(start);
             return;
         }
         Type type = Type.GetTypeFromCLSID(new Guid("45ba127d-10a8-46ea-8ab7-56ea9078943c"), true)!;

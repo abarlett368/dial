@@ -1,6 +1,10 @@
+using System.Collections.Concurrent;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Globalization;
+using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Automation.Peers;
@@ -34,6 +38,33 @@ public partial class RadialWindow : Window
     private readonly List<Canvas> _sectorContents = new();
     private readonly Dictionary<string, (double Radius, double FontSize, double Width, double Height)> _centerLayouts = new();
     private readonly FontFamily _fluentIcons = new("Segoe Fluent Icons, Segoe MDL2 Assets");
+    private static readonly FontFamily SegoeUiFont = new("Segoe UI");
+    private static readonly SolidColorBrush DarkContentBrush = FreezeBrush(0xFFFFFFFF);
+    private static readonly SolidColorBrush LightContentBrush = FreezeBrush(0xFF1A1A1A);
+    private static readonly Geometry CenterCloseGeometry = CreateCenterCloseGeometry();
+    private static readonly ConcurrentDictionary<string, Geometry> GlyphGeometryCache = new();
+    private static readonly ConcurrentDictionary<string, (Rect Bounds, double FontSize)> LabelLayoutCache = new();
+    private static readonly ConcurrentDictionary<string, (double Radius, double FontSize, double Width, double Height)> CenterLayoutCache = new();
+    private static readonly FieldInfo? AutomationChildrenField = typeof(AutomationPeer)
+        .GetFields(BindingFlags.Instance | BindingFlags.NonPublic)
+        .FirstOrDefault(field => field.FieldType == typeof(List<AutomationPeer>));
+    private static readonly FieldInfo? AutomationValidField = typeof(AutomationPeer)
+        .GetField("_childrenValid", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly MethodInfo? AutomationEnsureChildrenMethod = typeof(AutomationPeer)
+        .GetMethod("EnsureChildren", BindingFlags.Instance | BindingFlags.NonPublic);
+    private const int MaximumGlyphCacheEntries = 512;
+    private const int MaximumLabelLayoutCacheEntries = 1024;
+    private const int MaximumCenterLayoutCacheEntries = 1024;
+
+    [GeneratedRegex(@"[\p{IsBasicLatin}\p{IsLatin-1Supplement}]+")]
+    private static partial Regex LatinRunRegex();
+
+    private static Geometry CreateCenterCloseGeometry()
+    {
+        var geometry = Geometry.Parse("M1,1 L13,13 M13,1 L1,13");
+        geometry.Freeze();
+        return geometry;
+    }
 
     private double _cx, _cy, _innerR, _outerR;
     private int _selectedIndex = -1;
@@ -77,6 +108,20 @@ public partial class RadialWindow : Window
     public void RefreshAppearance()
     {
         if (!IsVisible || _dismissTask is { IsCompleted: false }) return;
+        try
+        {
+            RefreshAppearanceCore();
+        }
+        catch (Exception exception) when (exception is COMException or Win32Exception
+            or InvalidOperationException)
+        {
+            ErrorService.LogError("DisplayError", exception);
+            try { _backdrop?.Hide(); } catch { }
+        }
+    }
+
+    private void RefreshAppearanceCore()
+    {
         _hoverColor = (Color)ColorConverter.ConvertFromString(HoverPalette.Resolve(_hoverColorKey, ThemeService.IsDark));
         _backdrop!.Apply(_items.Count, _showCenter);
         MenuCanvas.Children.Clear();
@@ -226,7 +271,7 @@ public partial class RadialWindow : Window
 
     private IntPtr OnWindowMessage(IntPtr hwnd, int message, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
-        if (message == 0x0047 && !_closed && IsVisible) _backdrop?.SynchronizeOrder();
+        if (message == 0x0047 && !_closed && IsVisible) TrySynchronizeOrder();
         if (message == 0x0201 && IsVisible)
         {
             var dpi = VisualTreeHelper.GetDpi(this);
@@ -263,6 +308,14 @@ public partial class RadialWindow : Window
             _iconMode = iconMode;
             _showCenter = showCenter;
 
+            foreach (var sectorScale in _sectorScales)
+            {
+                sectorScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+                sectorScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+            }
+            _sectorScales.Clear();
+            ++_selectionAnimationVersion;
+            _sectorAnimating = false;
             MenuCanvas.Children.Clear();
             _wedges.Clear();
             ComputeGeometry();
@@ -277,7 +330,7 @@ public partial class RadialWindow : Window
             Show();
             if (version == _requestVersion && IsVisible) QueueEntryAnimation(version);
         }
-        catch (Exception exception) when (exception is Win32Exception or COMException)
+        catch (Exception exception)
         {
             Hide();
             _backdrop?.Hide();
@@ -395,7 +448,27 @@ public partial class RadialWindow : Window
         }
 
         if (_showCenter) AddCenterText();
-        UIElementAutomationPeer.FromElement(this)?.InvalidatePeer();
+        RefreshAutomationTree(this);
+    }
+
+    private static void RefreshAutomationTree(Window window)
+    {
+        var peer = System.Windows.Automation.Peers.UIElementAutomationPeer.FromElement(window);
+        peer?.InvalidatePeer();
+        if (peer is null) return;
+        // WPF caches children and InvalidatePeer does not rebuild that cache or the
+        // child parent/index bookkeeping. Clear the cache and re-run EnsureChildren.
+        try
+        {
+            AutomationChildrenField?.SetValue(peer, null);
+            AutomationValidField?.SetValue(peer, false);
+            AutomationEnsureChildrenMethod?.Invoke(peer, null);
+        }
+        catch (Exception exception) when (exception is System.Reflection.TargetInvocationException
+            or System.FieldAccessException or ArgumentException or MissingMethodException)
+        {
+            try { peer.InvalidatePeer(); } catch { }
+        }
     }
 
     private void AddItemContent(MenuItemModel item, int index, Geometry clip)
@@ -447,7 +520,7 @@ public partial class RadialWindow : Window
                 iconEl = new TextBlock
                 {
                     Text = icon.Glyph,
-                    FontFamily = new FontFamily("Segoe UI"),
+                    FontFamily = SegoeUiFont,
                     FontSize = FitTextFontSize(icon.Glyph!, bounds.Width, bounds.Height, 14, 5),
                     FontWeight = FontWeights.SemiBold,
                     Foreground = ContentBrush(),
@@ -461,10 +534,7 @@ public partial class RadialWindow : Window
             }
             else
             {
-                var glyph = new FormattedText(icon.Glyph!, LocalizationService.CurrentCulture, FlowDirection.LeftToRight,
-                    new Typeface(_fluentIcons, FontStyles.Normal, FontWeights.Normal, FontStretches.Normal),
-                    iconSize, Brushes.White, VisualTreeHelper.GetDpi(this).PixelsPerDip).BuildGeometry(new Point());
-                glyph.Freeze();
+                var glyph = GetGlyphGeometry(icon.Glyph!, iconSize, VisualTreeHelper.GetDpi(this).PixelsPerDip);
                 iconEl = new Path
                 {
                     Data = glyph,
@@ -550,7 +620,7 @@ public partial class RadialWindow : Window
             Text = "",
             Language = System.Windows.Markup.XmlLanguage.GetLanguage(LocalizationService.CurrentCulture.IetfLanguageTag),
             FontSize = 14,
-            FontFamily = new FontFamily("Segoe UI"),
+            FontFamily = SegoeUiFont,
             FontWeight = FontWeights.Light,
             Foreground = ContentBrush(),
             TextAlignment = TextAlignment.Center,
@@ -575,7 +645,7 @@ public partial class RadialWindow : Window
         centerGrid.Children.Add(_centerText);
         _centerClose = new Path
         {
-            Data = Geometry.Parse("M1,1 L13,13 M13,1 L1,13"),
+            Data = CenterCloseGeometry,
             Width = 14,
             Height = 14,
             Stroke = ContentBrush(),
@@ -596,11 +666,18 @@ public partial class RadialWindow : Window
 
     private (double Radius, double FontSize, double Width, double Height) GetCenterLayout(string text)
     {
+        double pixelsPerDip = VisualTreeHelper.GetDpi(this).PixelsPerDip;
+        string key = string.Create(CultureInfo.InvariantCulture,
+            $"{text}|{LocalizationService.CurrentCulture.Name}|{pixelsPerDip}");
+        if (CenterLayoutCache.TryGetValue(key, out var cached)) return cached;
+        if (CenterLayoutCache.Count >= MaximumCenterLayoutCacheEntries) CenterLayoutCache.Clear();
+
+        var words = ExtractLatinWords(text);
         var probe = new TextBlock
         {
             Text = text,
             TextWrapping = TextWrapping.WrapWithOverflow,
-            FontFamily = new FontFamily("Segoe UI"),
+            FontFamily = SegoeUiFont,
             FontWeight = FontWeights.SemiBold,
             TextTrimming = TextTrimming.CharacterEllipsis,
             LineStackingStrategy = LineStackingStrategy.BlockLineHeight,
@@ -610,7 +687,7 @@ public partial class RadialWindow : Window
         {
             probe.FontSize = fontSize;
             probe.LineHeight = Math.Ceiling(fontSize * 1.25);
-            double wordWidth = GetLongestWordWidth(text, fontSize);
+            double wordWidth = GetLongestWordWidth(words, fontSize);
             (double Radius, double FontSize, double Width, double Height)? best = null;
             for (double width = 24; width <= DialGeometry.MaximumCenterRadius * 2 - 20; width += 4)
             {
@@ -622,10 +699,16 @@ public partial class RadialWindow : Window
                 if (radius <= DialGeometry.MaximumCenterRadius && (best is null || radius < best.Value.Radius))
                     best = (Math.Max(radius, DialGeometry.CenterRadius), fontSize, width, height);
             }
-            if (best is { } fitted) return fitted;
+            if (best is { } fitted)
+            {
+                CenterLayoutCache[key] = fitted;
+                return fitted;
+            }
         }
         double side = Math.Floor(DialGeometry.MaximumCenterRadius * Math.Sqrt(2) - 20);
-        return (DialGeometry.MaximumCenterRadius, 12, side, Math.Floor(side / 15) * 15 + 1);
+        var fallback = (DialGeometry.MaximumCenterRadius, 12.0, side, Math.Floor(side / 15) * 15 + 1);
+        CenterLayoutCache[key] = fallback;
+        return fallback;
     }
 
     private void UpdateCenterLayout()
@@ -638,13 +721,33 @@ public partial class RadialWindow : Window
         _backdrop?.SetCenterRadius(radius, VisualTreeHelper.GetDpi(this));
     }
 
+    private Geometry GetGlyphGeometry(string glyph, double size, double pixelsPerDip)
+    {
+        string key = string.Create(CultureInfo.InvariantCulture,
+            $"{glyph}|{size}|{pixelsPerDip}|{LocalizationService.CurrentCulture.Name}");
+        if (GlyphGeometryCache.Count >= MaximumGlyphCacheEntries) GlyphGeometryCache.Clear();
+        return GlyphGeometryCache.GetOrAdd(key, _ =>
+        {
+            var glyphText = new FormattedText(glyph, LocalizationService.CurrentCulture, FlowDirection.LeftToRight,
+                new Typeface(_fluentIcons, FontStyles.Normal, FontWeights.Normal, FontStretches.Normal),
+                size, Brushes.White, pixelsPerDip);
+            var geometry = glyphText.BuildGeometry(new Point());
+            geometry.Freeze();
+            return geometry;
+        });
+    }
+
     private (Rect Bounds, double FontSize) GetLabelLayout(string text, int index, double radius, Rect? stackedBounds)
     {
+        string layoutKey = string.Create(CultureInfo.InvariantCulture,
+            $"{text}|{index}|{_items.Count}|{radius}|{stackedBounds}|{LocalizationService.CurrentCulture.Name}|{VisualTreeHelper.GetDpi(this).PixelsPerDip}");
+        if (LabelLayoutCache.TryGetValue(layoutKey, out var cached)) return cached;
+        if (LabelLayoutCache.Count >= MaximumLabelLayoutCacheEntries) LabelLayoutCache.Clear();
         var probe = new TextBlock
         {
             Text = text,
             TextWrapping = TextWrapping.WrapWithOverflow,
-            FontFamily = new FontFamily("Segoe UI"),
+            FontFamily = SegoeUiFont,
             FontWeight = FontWeights.SemiBold,
             LineHeight = 12,
             LineStackingStrategy = LineStackingStrategy.BlockLineHeight
@@ -652,26 +755,52 @@ public partial class RadialWindow : Window
         var candidates = stackedBounds is { } stacked ? new[] { stacked } : new[] { 12.0, 24, 36, 48 }
             .Select(height => DialGeometry.GetContentBounds(index, _items.Count, radius, DialGeometry.PreferredLabelWidth, height))
             .Distinct().ToArray();
-        for (double size = DialGeometry.MaximumLabelFontSize; size >= DialGeometry.MinimumLabelFontSize; size -= 0.25)
+        var words = ExtractLatinWords(text);
+        (Rect Bounds, double FontSize) Measure()
         {
-            probe.FontSize = size;
-            double wordWidth = GetLongestWordWidth(text, size);
-            foreach (Rect bounds in candidates)
+            for (double size = DialGeometry.MaximumLabelFontSize; size >= DialGeometry.MinimumLabelFontSize; size -= 0.25)
             {
-                probe.Width = bounds.Width;
-                probe.Measure(new Size(bounds.Width, double.PositiveInfinity));
-                if (probe.DesiredSize.Height <= bounds.Height && wordWidth <= bounds.Width)
-                    return (bounds, size);
+                probe.FontSize = size;
+                double wordWidth = GetLongestWordWidth(words, size);
+                foreach (Rect bounds in candidates)
+                {
+                    probe.Width = bounds.Width;
+                    probe.Measure(new Size(bounds.Width, double.PositiveInfinity));
+                    if (probe.DesiredSize.Height <= bounds.Height && wordWidth <= bounds.Width)
+                        return (bounds, size);
+                }
             }
+            return (candidates.MaxBy(bounds => bounds.Width * Math.Floor(bounds.Height / 12)), DialGeometry.MinimumLabelFontSize);
         }
-        return (candidates.MaxBy(bounds => bounds.Width * Math.Floor(bounds.Height / 12)), DialGeometry.MinimumLabelFontSize);
+
+        var result = Measure();
+        LabelLayoutCache[layoutKey] = result;
+        return result;
     }
 
-    private double GetLongestWordWidth(string text, double fontSize) =>
-        System.Text.RegularExpressions.Regex.Matches(text, @"[\p{IsBasicLatin}\p{IsLatin-1Supplement}]+")
-            .Select(match => match.Value.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
-            .SelectMany(words => words)
-            .Select(word => MeasureText(word, fontSize, 10000).WidthIncludingTrailingWhitespace).DefaultIfEmpty(0).Max();
+    private static string[] ExtractLatinWords(string text)
+    {
+        var matches = LatinRunRegex().Matches(text);
+        if (matches.Count == 0) return [];
+        var words = new List<string>();
+        foreach (Match match in matches)
+        {
+            foreach (string word in match.Value.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
+                words.Add(word);
+        }
+        return words.ToArray();
+    }
+
+    private double GetLongestWordWidth(string[] words, double fontSize)
+    {
+        double max = 0;
+        for (int i = 0; i < words.Length; i++)
+        {
+            double width = MeasureText(words[i], fontSize, 10000).WidthIncludingTrailingWhitespace;
+            if (width > max) max = width;
+        }
+        return max;
+    }
 
     private double FitTextFontSize(string text, double maxWidth, double maxHeight, double maximum, double minimum)
     {
@@ -688,7 +817,7 @@ public partial class RadialWindow : Window
 
     private FormattedText MeasureText(string text, double size, double width) => new(
         text, CultureInfo.CurrentUICulture, FlowDirection.LeftToRight,
-        new Typeface(new FontFamily("Segoe UI"), FontStyles.Normal, FontWeights.SemiBold, FontStretches.Normal),
+        new Typeface(SegoeUiFont, FontStyles.Normal, FontWeights.SemiBold, FontStretches.Normal),
         size, Brushes.White, VisualTreeHelper.GetDpi(this).PixelsPerDip)
     {
         MaxTextWidth = width,
@@ -801,6 +930,14 @@ public partial class RadialWindow : Window
                 scale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
                 scale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
             }
+            foreach (var sectorScale in _sectorScales)
+            {
+                sectorScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+                sectorScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+            }
+            _sectorScales.Clear();
+            ++_selectionAnimationVersion;
+            _sectorAnimating = false;
             MenuCanvas.Children.Clear();
             _wedges.Clear();
             _sectorFills.Clear();
@@ -863,14 +1000,45 @@ public partial class RadialWindow : Window
     }
 
     private static Brush ContentBrush() => SystemParameters.HighContrast ? SystemColors.WindowTextBrush
-        : FreezeBrush(ThemeService.IsDark ? 0xFFFFFFFF : 0xFF1A1A1A);
+        : ThemeService.IsDark ? DarkContentBrush : LightContentBrush;
+
+    private void TrySynchronizeOrder()
+    {
+        try { _backdrop?.SynchronizeOrder(); }
+        catch (Win32Exception exception)
+        {
+            Trace.TraceWarning("Could not synchronize backdrop window order: {0}", exception.Message);
+        }
+    }
+
+    private void TryBeginAnimation()
+    {
+        try { _backdrop?.BeginAnimation(); }
+        catch (Win32Exception exception)
+        {
+            Trace.TraceWarning("Could not clear hit region for animation: {0}", exception.Message);
+        }
+    }
+
+    private void TrySetHitRegion(int? selectedIndex = null)
+    {
+        if (_closed || _backdrop is null) return;
+        try
+        {
+            _backdrop.SetHitRegion(VisualTreeHelper.GetDpi(this), CurrentCenterRadius, !_showCenter, selectedIndex);
+        }
+        catch (Win32Exception exception)
+        {
+            Trace.TraceWarning("Could not update dial hit region: {0}", exception.Message);
+        }
+    }
 
     private void TrackAnimation()
     {
         if (_trackingAnimation) return;
         _trackingAnimation = true;
         MenuCanvas.CacheMode = null;
-        _backdrop!.BeginAnimation();
+        TryBeginAnimation();
         CompositionTarget.Rendering += OnAnimationFrame;
     }
 
@@ -882,7 +1050,7 @@ public partial class RadialWindow : Window
         UpdateNativeShape();
         MenuCanvas.CacheMode = null;
         if (!_closed && !_centerAnimating && !_sectorAnimating)
-            _backdrop!.SetHitRegion(VisualTreeHelper.GetDpi(this), CurrentCenterRadius, !_showCenter, _selectedIndex);
+            TrySetHitRegion(_selectedIndex);
     }
 
     private void OnAnimationFrame(object? sender, EventArgs e) => UpdateNativeShape();
@@ -1020,6 +1188,8 @@ public partial class RadialWindow : Window
         ++_requestVersion;
         _dismissCompletion?.TrySetResult();
         StopTrackingAnimation();
+        IntPtr hwnd = new WindowInteropHelper(this).Handle;
+        if (hwnd != IntPtr.Zero) HwndSource.FromHwnd(hwnd)?.RemoveHook(OnWindowMessage);
         _backdrop?.Dispose();
         base.OnClosed(e);
     }
@@ -1045,12 +1215,12 @@ public partial class RadialWindow : Window
         }
         ++_selectionAnimationVersion;
         _sectorAnimating = NativeBackdrop.AnimationsEnabled;
-        if (_sectorAnimating) _backdrop!.BeginAnimation();
+        if (_sectorAnimating) TryBeginAnimation();
 
         if (previous >= 0) UpdateSectorSelection(previous, false);
         if (idx >= 0) UpdateSectorSelection(idx, true);
         if (!_sectorAnimating && !_trackingAnimation && !_centerAnimating)
-            _backdrop!.SetHitRegion(VisualTreeHelper.GetDpi(this), CurrentCenterRadius, !_showCenter, _selectedIndex);
+            TrySetHitRegion(_selectedIndex);
 
         if (SystemParameters.HighContrast)
         {
@@ -1088,7 +1258,7 @@ public partial class RadialWindow : Window
             _centerAnimating = resizeCenter;
             if (resizeCenter)
             {
-                _backdrop!.BeginAnimation();
+                TryBeginAnimation();
                 var animation = new DoubleAnimation(CurrentCenterRadius, layout.Radius, TimeSpan.FromMilliseconds(210))
                 {
                     EasingFunction = new QuinticEase { EasingMode = EasingMode.EaseOut }
@@ -1098,7 +1268,7 @@ public partial class RadialWindow : Window
                     if (_closed || centerAnimationVersion != _centerAnimationVersion) return;
                     _centerAnimating = false;
                     if (!_trackingAnimation && !_sectorAnimating && IsVisible)
-                        _backdrop!.SetHitRegion(VisualTreeHelper.GetDpi(this), CurrentCenterRadius, !_showCenter, _selectedIndex);
+                        TrySetHitRegion(_selectedIndex);
                 };
                 BeginAnimation(CenterRadiusProperty, animation);
             }
@@ -1108,7 +1278,7 @@ public partial class RadialWindow : Window
                 SetValue(CenterRadiusProperty, layout.Radius);
                 UpdateCenterLayout();
                 if (!_closed && !_trackingAnimation && !_sectorAnimating && IsVisible)
-                    _backdrop!.SetHitRegion(VisualTreeHelper.GetDpi(this), CurrentCenterRadius, !_showCenter, _selectedIndex);
+                    TrySetHitRegion(_selectedIndex);
             }
         }
         else
@@ -1118,7 +1288,7 @@ public partial class RadialWindow : Window
             SetValue(CenterRadiusProperty, layout.Radius);
             UpdateCenterLayout();
             if (!_closed && !_trackingAnimation && !_sectorAnimating && IsVisible)
-                _backdrop!.SetHitRegion(VisualTreeHelper.GetDpi(this), CurrentCenterRadius, !_showCenter, _selectedIndex);
+                TrySetHitRegion(_selectedIndex);
         }
     }
 
@@ -1136,7 +1306,7 @@ public partial class RadialWindow : Window
                 if (_closed || version != _selectionAnimationVersion || (!selected && _selectedIndex >= 0)) return;
                 _sectorAnimating = false;
                 if (IsVisible && !_centerAnimating && !_trackingAnimation)
-                    _backdrop!.SetHitRegion(VisualTreeHelper.GetDpi(this), CurrentCenterRadius, !_showCenter, _selectedIndex);
+                    TrySetHitRegion(_selectedIndex);
             };
             scale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
             scale.BeginAnimation(ScaleTransform.ScaleXProperty, animation);

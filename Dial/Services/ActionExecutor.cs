@@ -30,7 +30,7 @@ public static class ActionExecutor
                     await RunSystemCommandAsync(item.Command, targetWindow);
                     break;
                 case MenuItemType.RunScript:
-                    Process.Start(CreateScriptStartInfo(item));
+                    using (Process.Start(CreateScriptStartInfo(item))) { }
                     break;
                 case MenuItemType.ClipboardSnippet:
                     await PasteAsync(item.Target, targetWindow);
@@ -81,7 +81,7 @@ public static class ActionExecutor
             InstalledAppService.Activate(item.Target, item.Arguments, item.RunAsAdministrator);
             return;
         }
-        Process.Start(CreateAppStartInfo(item));
+        using var _ = Process.Start(CreateAppStartInfo(item));
     }
 
     public static ProcessStartInfo CreateAppStartInfo(MenuItemModel item)
@@ -100,7 +100,7 @@ public static class ActionExecutor
 
     private static void OpenPath(string target)
     {
-        Process.Start(new ProcessStartInfo { FileName = Environment.ExpandEnvironmentVariables(target), UseShellExecute = true });
+        using var _ = Process.Start(new ProcessStartInfo { FileName = Environment.ExpandEnvironmentVariables(target), UseShellExecute = true });
     }
 
     internal static ProcessStartInfo CreateScriptStartInfo(MenuItemModel item)
@@ -191,7 +191,12 @@ public static class ActionExecutor
     internal static async Task WaitForPhysicalKeyReleaseAsync(Action ensureTarget, string releaseErrorKey,
         Func<bool>? anyKeyDown = null, TimeSpan? timeout = null)
     {
-        anyKeyDown ??= () => Enumerable.Range(1, 254).Any(vk => (GetAsyncKeyState(vk) & 0x8000) != 0);
+        anyKeyDown ??= static () =>
+        {
+            for (int vk = 1; vk <= 254; vk++)
+                if ((GetAsyncKeyState(vk) & 0x8000) != 0) return true;
+            return false;
+        };
         var timer = Stopwatch.StartNew();
         while (true)
         {
@@ -226,10 +231,10 @@ public static class ActionExecutor
                 if (!SetSuspendState(false, false, false)) throw new Win32Exception(Marshal.GetLastWin32Error());
                 break;
             case SystemCommand.Restart:
-                Process.Start(new ProcessStartInfo("shutdown.exe", "/r /t 0") { UseShellExecute = true, CreateNoWindow = true });
+                using (Process.Start(new ProcessStartInfo("shutdown.exe", "/r /t 0") { UseShellExecute = true, CreateNoWindow = true })) { }
                 break;
             case SystemCommand.Shutdown:
-                Process.Start(new ProcessStartInfo("shutdown.exe", "/s /t 0") { UseShellExecute = true, CreateNoWindow = true });
+                using (Process.Start(new ProcessStartInfo("shutdown.exe", "/s /t 0") { UseShellExecute = true, CreateNoWindow = true })) { }
                 break;
             case SystemCommand.SignOut:
                 if (!ExitWindowsEx(0, 0)) throw new Win32Exception(Marshal.GetLastWin32Error());
@@ -256,16 +261,16 @@ public static class ActionExecutor
                 await SendSystemChordAsync(targetWindow, 0x5B, 0x44);
                 break;
             case SystemCommand.TaskManager:
-                Process.Start(new ProcessStartInfo("taskmgr.exe") { UseShellExecute = true });
+                using (Process.Start(new ProcessStartInfo("taskmgr.exe") { UseShellExecute = true })) { }
                 break;
             case SystemCommand.EmptyRecycleBin:
                 Marshal.ThrowExceptionForHR(SHEmptyRecycleBin(IntPtr.Zero, null, 0));
                 break;
             case SystemCommand.OpenSettings:
-                Process.Start(new ProcessStartInfo("ms-settings:") { UseShellExecute = true });
+                using (Process.Start(new ProcessStartInfo("ms-settings:") { UseShellExecute = true })) { }
                 break;
             case SystemCommand.ControlPanel:
-                Process.Start(new ProcessStartInfo("control.exe") { UseShellExecute = true });
+                using (Process.Start(new ProcessStartInfo("control.exe") { UseShellExecute = true })) { }
                 break;
             case SystemCommand.ClipboardHistory:
                 await SendSystemChordAsync(targetWindow, 0x5B, 0x56);
